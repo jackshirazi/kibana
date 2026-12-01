@@ -20,6 +20,7 @@ import { ApmFeatureFlagName } from '../../../../common/apm_feature_flags';
 
 type Tab = AppHeaderTab & {
   key:
+    | 'autotrace'
     | 'agent-configuration'
     | 'agent-keys'
     | 'anomaly-detection'
@@ -113,6 +114,14 @@ function getTabs({
           },
         ]
       : []),
+    {
+      key: 'autotrace',
+      id: 'autotrace',
+      label: i18n.translate('xpack.apm.settings.autotrace', { defaultMessage: 'Autotrace' }),
+      href: router.link('/settings/autotrace'),
+      hidden: !agentConfigurationAvailable,
+      'data-test-subj': 'apmSettingsTab_autotrace',
+    },
     {
       key: 'agent-explorer',
       id: 'agent-explorer',

@@ -59,7 +59,9 @@ async function writeWorkspaceFile(pkgs, resolutions, log) {
     );
   }
 
-  const next = renderOverrides(current.replace(packagesRe, packagesBlock), resolutions);
+  const normalized = current.replace(/\r\n/g, '\n');
+  const rendered = renderOverrides(normalized.replace(packagesRe, packagesBlock), resolutions);
+  const next = current.includes('\r\n') ? rendered.replace(/\n/g, '\r\n') : rendered;
   if (current !== next) {
     await Fsp.writeFile(WORKSPACE_PATH, next);
     log.warning('updated pnpm-workspace.yaml');

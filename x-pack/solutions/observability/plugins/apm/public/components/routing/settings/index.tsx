@@ -13,6 +13,7 @@ import { AgentConfigurationPageStep } from '../../../../common/agent_configurati
 import { environmentSchema } from '../../../../common/environment_rt';
 import { Breadcrumb } from '../../app/breadcrumb';
 import { AgentConfigurations } from '../../app/settings/agent_configurations';
+import { Autotrace, autotraceTitle } from '../../app/settings/autotrace';
 import { AgentExplorer } from '../../app/settings/agent_explorer';
 import { AgentKeys } from '../../app/settings/agent_keys';
 import { AnomalyDetection } from '../../app/settings/anomaly_detection';
@@ -72,6 +73,7 @@ export const settingsRoute = {
         }),
         element: <AgentConfigurations />,
       }),
+      '/settings/autotrace': page({ title: autotraceTitle, tab: 'autotrace', element: <Autotrace /> }),
       '/settings/agent-configuration/create': {
         ...page({
           title: i18n.translate('xpack.apm.views.settings.createAgentConfiguration.title', {

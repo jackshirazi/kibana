@@ -19,10 +19,14 @@ import { REPO_ROOT } from '../../lib/paths.mjs';
 export async function regenerateBaseTsconfig(packages, log) {
   const tsconfigPath = Path.resolve(REPO_ROOT, 'tsconfig.base.json');
   const current = await Fsp.readFile(tsconfigPath, 'utf8');
-  const lines = current.split('\n');
+  const eol = current.includes('\r\n') ? '\r\n' : '\n';
+  const lines = current.split(/\r?\n/);
 
   const start = lines.findIndex((l) => l.trim() === '// START AUTOMATED PACKAGE LISTING');
   const end = lines.findIndex((l) => l.trim() === '// END AUTOMATED PACKAGE LISTING');
+  if (start < 0 || end <= start) {
+    throw new Error('tsconfig.base.json must contain the start and end automated package markers');
+  }
 
   const updated = [
     ...lines.slice(0, start + 1),
@@ -31,7 +35,7 @@ export async function regenerateBaseTsconfig(packages, log) {
       `      "${p.id}/*": ["./${p.normalizedRepoRelativeDir}/*"],`,
     ]),
     ...lines.slice(end),
-  ].join('\n');
+  ].join(eol);
 
   if (updated !== current) {
     await Fsp.writeFile(tsconfigPath, updated);

@@ -141,6 +141,7 @@ describe('SettingsTemplate', () => {
       renderTemplate('general-settings');
 
       expect(screen.queryByTestId('apmSettingsTab_agent-configuration')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('apmSettingsTab_autotrace')).not.toBeInTheDocument();
     });
 
     it('shows Agent Configuration when agentConfigurationAvailable is true', () => {
@@ -148,6 +149,7 @@ describe('SettingsTemplate', () => {
       renderTemplate('general-settings');
 
       expect(screen.getByTestId('apmSettingsTab_agent-configuration')).toBeInTheDocument();
+      expect(screen.getByTestId('apmSettingsTab_autotrace')).toBeInTheDocument();
     });
 
     it('hides Indices when configurableIndicesAvailable is false', () => {
