@@ -5,106 +5,278 @@
  * 2.0.
  */
 
+import { z } from '@kbn/zod/v4';
 import React, { useState } from 'react';
-import { EuiButton, EuiCallOut, EuiCodeBlock, EuiPanel, EuiSpacer, EuiSwitch, EuiText, EuiTitle } from '@elastic/eui';
+import { EuiButton, EuiInMemoryTable, EuiSelect, EuiSpacer, EuiText, EuiTitle } from '@elastic/eui';
+import type { EuiBasicTableColumn } from '@elastic/eui';
 import { i18n } from '@kbn/i18n';
+import type { APIReturnType } from '../../../services/rest/create_call_apm_api';
 import { FETCH_STATUS, useFetcher } from '../../../hooks/use_fetcher';
 import { useApmPluginContext } from '../../../context/apm_plugin/use_apm_plugin_context';
 import { getApmInternalServices } from '../../../plugin';
 
-export const autotraceTitle = i18n.translate('xpack.apm.settings.autotrace', { defaultMessage: 'Autotrace' });
+export const autotraceTitle = i18n.translate('xpack.apm.settings.autotrace', {
+  defaultMessage: 'Autotrace',
+});
 const service = { name: 'elastic-autotrace-poc' };
-const applications = [
-  { host: 'orders-01', serviceName: 'orders.service', executable: '/opt/orders/bin/java', args: '-jar orders.jar', pid: 2134, runtime: 'Java', containerized: false },
-  { host: 'orders-01', serviceName: 'worker', executable: '/usr/local/bin/node', args: '/app/worker.js', pid: 3197, runtime: 'Node.js', containerized: true },
-];
+type Application = APIReturnType<'GET /internal/apm/autotrace/services'>['services'][number];
+type Policy = { obi: 'include' | 'exclude'; injector: 'include' | 'exclude' };
 
-type Preferences = { injector: boolean; obi: boolean };
+const storedRule = z.object({
+  match: z.object({ host: z.string(), executable: z.string(), service: z.string() }),
+  obi: z.enum(['include', 'exclude']),
+  injector: z.enum(['include', 'exclude']),
+});
 
-function buildRule(app: typeof applications[number], preferences: Preferences) {
-  return {
-    match: { host: app.host, executable: app.executable, service: app.serviceName },
-    injector: preferences.injector ? 'include' : 'exclude',
-    obi: preferences.obi ? 'include' : 'exclude',
-  };
+const include = i18n.translate('xpack.apm.autotrace.include', { defaultMessage: 'Include' });
+const exclude = i18n.translate('xpack.apm.autotrace.exclude', { defaultMessage: 'Exclude' });
+const unset = i18n.translate('xpack.apm.autotrace.unset', { defaultMessage: 'Unconfigured' });
+const unknown = i18n.translate('xpack.apm.autotrace.unknown', { defaultMessage: 'Unknown' });
+
+function injectorReason(app: Application) {
+  if (app.containerized)
+    return i18n.translate('xpack.apm.autotrace.containerized', {
+      defaultMessage: 'OBI only (containerized process)',
+    });
+  if (!app.host || !app.executable)
+    return i18n.translate('xpack.apm.autotrace.noSelector', {
+      defaultMessage: 'Missing host or executable path',
+    });
+  if (app.os && app.os.toLowerCase() !== 'linux')
+    return i18n.translate('xpack.apm.autotrace.os', { defaultMessage: 'Requires Linux' });
+  if (!app.runtime || !/^(java|jvm|node(\.js|js)?|python|ruby|dotnet|\.net)$/i.test(app.runtime))
+    return i18n.translate('xpack.apm.autotrace.language', {
+      defaultMessage: 'Unsupported or unknown runtime',
+    });
 }
 
 export function Autotrace() {
   const { core } = useApmPluginContext();
-  const { data, refetch, status } = useFetcher(
-    (callApmApi) => callApmApi('GET /api/apm/settings/agent-configuration 2023-10-31'),
-    [],
-    { preservePreviousData: false }
-  );
-  const config = data?.configurations.find(({ service: target }) =>
-    target.name === service.name && !target.environment
-  );
-  const [draft, setDraft] = useState<Record<string, Preferences>>({});
-  const [saving, setSaving] = useState(false);
-  const settings = { ...config?.settings };
-  const rows = applications.map((app) => {
-    const key = 'autotrace_' + app.serviceName.replaceAll('.', '_');
-    const saved = settings[key];
-    // Match the supported rule shapes before replacing an existing setting.
-    const options = [false, true].flatMap((obi) => (app.containerized ? [false] : [false, true]).map((injector) => ({ obi, injector })));
-    const original = options.find((option) => JSON.stringify(buildRule(app, option)) === saved);
-    const preferences = draft[key] ?? original ?? { obi: true, injector: false };
-    const rule = buildRule(app, preferences);
-    settings[key] = JSON.stringify(rule);
-    return { app, key, preferences, rule, invalid: saved !== undefined && !original };
+  const inventory = useFetcher((api) => api('GET /internal/apm/autotrace/services'), [], {
+    useLegacyCallApmApi: true,
   });
-  const editable = status === FETCH_STATUS.SUCCESS && Boolean(core.application.capabilities.apm['settings:save']);
-  const canApply = editable &&
-    rows.every(({ invalid }) => !invalid) && rows.some(({ key }) => settings[key] !== config?.settings[key]);
-
-  async function apply() {
+  const configList = useFetcher(
+    (api) => api('GET /api/apm/settings/agent-configuration 2023-10-31'),
+    []
+  );
+  const config = configList.data?.configurations.find(
+    ({ service: target }) => target.name === service.name && !target.environment
+  );
+  const published = Object.entries(config?.settings ?? {}).flatMap(([key, value]) => {
+    if (!key.startsWith('autotrace_')) return [];
+    try {
+      const parsed = storedRule.safeParse(JSON.parse(value));
+      if (!parsed.success) return [];
+      const { match, obi, injector } = parsed.data;
+      return [{ key, match, policy: { obi, injector } }];
+    } catch {
+      return [];
+    }
+  });
+  const [draft, setDraft] = useState<Partial<Record<string, Policy>>>({});
+  const [saving, setSaving] = useState(false);
+  const editable =
+    configList.status === FETCH_STATUS.SUCCESS &&
+    Boolean(core.application.capabilities.apm['settings:save']) &&
+    !saving;
+  function row(app: Application) {
+    const match = { host: app.host, executable: app.executable, service: app.name };
+    const existing = published.find(
+      (rule) =>
+        rule.match.host === match.host &&
+        rule.match.executable === match.executable &&
+        rule.match.service === match.service
+    );
+    const id = JSON.stringify(match);
+    return { match, id, existing, policy: draft[id] ?? existing?.policy };
+  }
+  function control(app: Application, method: keyof Policy) {
+    const { id, policy } = row(app);
+    return (
+      <EuiSelect
+        compressed
+        aria-label={i18n.translate('xpack.apm.autotrace.ruleLabel', {
+          defaultMessage: '{serviceName} {method} rule',
+          values: { serviceName: app.name, method },
+        })}
+        disabled={
+          !editable ||
+          !app.host ||
+          !app.executable ||
+          (method === 'injector' && Boolean(injectorReason(app)))
+        }
+        value={policy?.[method] ?? ''}
+        options={[
+          { value: '', text: unset, disabled: true },
+          { value: 'include', text: include },
+          { value: 'exclude', text: exclude },
+        ]}
+        onChange={(event) => {
+          const value = event.target.value;
+          if (value === 'include' || value === 'exclude') {
+            setDraft({
+              ...draft,
+              [id]: {
+                obi: policy?.obi ?? 'include',
+                injector: policy?.injector ?? 'exclude',
+                [method]: value,
+              },
+            });
+          }
+        }}
+      />
+    );
+  }
+  async function publish() {
+    const settings = { ...config?.settings };
+    let index = 0;
+    for (const app of inventory.data?.services ?? []) {
+      const { id, match, existing } = row(app);
+      if (!draft[id]) continue;
+      while (Object.hasOwn(settings, `autotrace_rule_${index}`)) index++;
+      settings[existing?.key ?? `autotrace_rule_${index}`] = JSON.stringify({
+        match,
+        ...draft[id],
+      });
+    }
     setSaving(true);
     try {
-      await getApmInternalServices().callApmApi('PUT /api/apm/settings/agent-configuration 2023-10-31', {
-        signal: null,
-        params: { query: { overwrite: Boolean(config) }, body: { service, settings } },
-      });
-      core.notifications.toasts.addSuccess(i18n.translate('xpack.apm.autotrace.saved', { defaultMessage: 'Autotrace configuration published' }));
+      await getApmInternalServices().callApmApi(
+        'PUT /api/apm/settings/agent-configuration 2023-10-31',
+        {
+          signal: null,
+          params: { query: { overwrite: Boolean(config) }, body: { service, settings } },
+        }
+      );
+      core.notifications.toasts.addSuccess(
+        i18n.translate('xpack.apm.autotrace.saved', {
+          defaultMessage: 'Autotrace configuration published',
+        })
+      );
       setDraft({});
-      refetch();
+      configList.refetch();
     } catch (error) {
-      core.notifications.toasts.addError(error, { title: i18n.translate('xpack.apm.autotrace.error', { defaultMessage: 'Could not publish Autotrace configuration' }) });
+      core.notifications.toasts.addError(error, {
+        title: i18n.translate('xpack.apm.autotrace.error', {
+          defaultMessage: 'Could not publish Autotrace configuration',
+        }),
+      });
     } finally {
       setSaving(false);
     }
   }
-
-  return <>
-    <EuiTitle size="s"><h2>{i18n.translate('xpack.apm.autotrace.title', { defaultMessage: 'Host application instrumentation' })}</h2></EuiTitle>
-    <EuiText><p>{i18n.translate('xpack.apm.autotrace.description', { defaultMessage: 'Sample inventory. Both processes currently use OBI. Preview the desired rules below, then publish them to the elastic-autotrace-poc service through agent central configuration.' })}</p></EuiText>
-    {rows.map(({ app, key, preferences, invalid }) => <React.Fragment key={key}>
-      <EuiSpacer size="m" />
-      <EuiPanel>
-        <EuiTitle size="xs"><h3>{app.host} / {app.serviceName}</h3></EuiTitle>
-        <EuiText><p>{app.runtime} · PID {app.pid} · <code>{app.executable} {app.args}</code></p></EuiText>
-        <EuiSpacer size="s" />
-        <EuiSwitch label={i18n.translate('xpack.apm.autotrace.obi', { defaultMessage: 'Include in OBI monitoring' })} checked={preferences.obi} disabled={!editable || saving} onChange={(event) => {
-          const obi = event.target.checked;
-          setDraft((prev) => ({ ...prev, [key]: { ...preferences, obi } }));
-        }} />
-        <EuiSpacer size="s" />
-        {app.containerized ? <EuiText>{i18n.translate('xpack.apm.autotrace.container', { defaultMessage: 'OBI only. The host Injector cannot instrument a containerized application.' })}</EuiText> :
-          <>
-            <EuiSwitch label={i18n.translate('xpack.apm.autotrace.injector', { defaultMessage: 'Enable Injector on next service start' })} checked={preferences.injector} disabled={!editable || saving} onChange={(event) => {
-              const injector = event.target.checked;
-              setDraft((prev) => ({ ...prev, [key]: { ...preferences, injector } }));
-            }} />
-            <EuiText size="s">{i18n.translate('xpack.apm.autotrace.restart', { defaultMessage: 'After the host receives an Injector change, restart {service} to apply it. OBI can continue tracing until application-agent telemetry arrives.', values: { service: app.serviceName } })}</EuiText>
-          </>}
-        {invalid && <EuiCallOut color="warning" title={i18n.translate('xpack.apm.autotrace.invalid', { defaultMessage: 'The published rule is incompatible with this POC. Review it in Agent configuration.' })} />}
-      </EuiPanel>
-    </React.Fragment>)}
-    <EuiSpacer size="m" />
-    <EuiTitle size="xs"><h3>{i18n.translate('xpack.apm.autotrace.preview', { defaultMessage: 'Rule preview' })}</h3></EuiTitle>
-    <EuiCodeBlock language="json">{JSON.stringify(rows.map(({ rule }) => rule), null, 2)}</EuiCodeBlock>
-    <EuiSpacer size="s" />
-    <EuiButton fill isDisabled={!canApply || saving} isLoading={saving} onClick={apply} data-test-subj="apmAutotracePublish">
-      {i18n.translate('xpack.apm.autotrace.publish', { defaultMessage: 'Publish rules' })}
-    </EuiButton>
-  </>;
+  const columns: Array<EuiBasicTableColumn<Application>> = [
+    {
+      field: 'name',
+      name: i18n.translate('xpack.apm.autotrace.service', { defaultMessage: 'Service' }),
+      sortable: true,
+    },
+    {
+      field: 'host',
+      name: i18n.translate('xpack.apm.autotrace.host', { defaultMessage: 'Host' }),
+      render: (value?: string) => value ?? '—',
+    },
+    {
+      field: 'executable',
+      name: i18n.translate('xpack.apm.autotrace.path', { defaultMessage: 'Executable path' }),
+      render: (value?: string) => value ?? '—',
+    },
+    {
+      field: 'command',
+      name: i18n.translate('xpack.apm.autotrace.command', { defaultMessage: 'Command line' }),
+      render: (value?: string) => value ?? '—',
+    },
+    {
+      field: 'pid',
+      name: i18n.translate('xpack.apm.autotrace.pid', { defaultMessage: 'PID' }),
+      render: (value?: string) => value ?? '—',
+    },
+    {
+      field: 'runtime',
+      name: i18n.translate('xpack.apm.autotrace.runtime', { defaultMessage: 'Language / runtime' }),
+      render: (value?: string) => value ?? unknown,
+    },
+    {
+      field: 'instrumentation',
+      name: i18n.translate('xpack.apm.autotrace.observed', {
+        defaultMessage: 'Observed instrumentation',
+      }),
+      render: (value?: string) => value ?? unknown,
+    },
+    {
+      name: i18n.translate('xpack.apm.autotrace.methods', {
+        defaultMessage: 'Instrumentation options',
+      }),
+      render: (app: Application) =>
+        injectorReason(app) ??
+        i18n.translate('xpack.apm.autotrace.both', { defaultMessage: 'OBI and Injector' }),
+    },
+    {
+      name: i18n.translate('xpack.apm.autotrace.obiRule', { defaultMessage: 'OBI rule' }),
+      render: (app: Application) => control(app, 'obi'),
+    },
+    {
+      name: i18n.translate('xpack.apm.autotrace.injectorRule', {
+        defaultMessage: 'Injector on restart',
+      }),
+      render: (app: Application) => control(app, 'injector'),
+    },
+  ];
+  const services = inventory.data?.services ?? [];
+  return (
+    <>
+      <EuiTitle size="s">
+        <h2>
+          {i18n.translate('xpack.apm.autotrace.title', {
+            defaultMessage: 'Host application instrumentation',
+          })}
+        </h2>
+      </EuiTitle>
+      <EuiText size="s">
+        {i18n.translate('xpack.apm.autotrace.window', {
+          defaultMessage:
+            'Services sending traces in the last 24 hours. Host and process fields come from the latest trace event for each service.',
+        })}
+      </EuiText>
+      <EuiSpacer size="s" />
+      <EuiButton size="s" onClick={inventory.refetch}>
+        {i18n.translate('xpack.apm.autotrace.refresh', { defaultMessage: 'Refresh services' })}
+      </EuiButton>
+      {inventory.data?.truncated && (
+        <EuiText>
+          {i18n.translate('xpack.apm.autotrace.limit', {
+            defaultMessage: 'Showing the 500 most recently traced services.',
+          })}
+        </EuiText>
+      )}
+      <EuiInMemoryTable
+        items={services}
+        columns={columns}
+        itemId="name"
+        pagination
+        sorting
+        loading={inventory.status === FETCH_STATUS.LOADING}
+        error={
+          inventory.status === FETCH_STATUS.FAILURE
+            ? i18n.translate('xpack.apm.autotrace.loadError', {
+                defaultMessage: 'Could not load traced services',
+              })
+            : undefined
+        }
+        noItemsMessage={i18n.translate('xpack.apm.autotrace.empty', {
+          defaultMessage: 'No services sent traces in the last 24 hours.',
+        })}
+      />
+      <EuiSpacer size="s" />
+      <EuiButton
+        fill
+        isDisabled={!editable || !services.some((app) => draft[row(app).id])}
+        isLoading={saving}
+        onClick={publish}
+        data-test-subj="apmAutotracePublish"
+      >
+        {i18n.translate('xpack.apm.autotrace.publish', { defaultMessage: 'Publish rules' })}
+      </EuiButton>
+    </>
+  );
 }

@@ -18,6 +18,23 @@ state=${AUTOTRACE_STATE_DIR:-"${XDG_STATE_HOME:-$HOME/.local/state}/kibana-autot
 start_local=${START_LOCAL_SCRIPT:-"$repo/../start-local/start-local.sh"}
 mkdir -p "$state"
 cd "$state"
+if [[ ! -f "$start_local" && -z ${START_LOCAL_SCRIPT:-} ]]; then
+  revision=1c0992fbdb675fbb3c23f575f2d73f3a6c5e96c4
+  start_local="$state/start-local-$revision.sh"
+  if [[ ! -f "$start_local" ]]; then
+    (
+      download=$(mktemp "$state/.start-local.XXXXXXXX")
+      trap 'rm -f -- "$download"' EXIT
+      curl -fsSL --retry 3 "https://raw.githubusercontent.com/elastic/start-local/$revision/start-local.sh" -o "$download"
+      echo "13bcea1207aa2b2cf7a184a9d02ab9ca41fed9d9e6d2474f7ce8a5011f2770c9  $download" | sha256sum --check -
+      mv "$download" "$start_local"
+    )
+  fi
+fi
+if [[ ! -r "$start_local" ]]; then
+  echo "Cannot read the start-local script at $start_local" >&2
+  exit 1
+fi
 compose=(docker compose -p kibana-autotrace-poc -f docker-compose.yml -f autotrace.yml)
 # Load the checked-out start-local generators without installing its stock Kibana.
 source <(sed -e 's/\r$//' -e '/^# Trap ctrl-c/,$d' "$start_local")
@@ -95,7 +112,10 @@ if ! command -v pnpm >/dev/null || [[ $(pnpm --version) != "${required_pnpm#pnpm
 fi
 node scripts/kbn bootstrap
 cd "$state"
-"${compose[@]}" up -d --wait elasticsearch edot-collector
+if ! "${compose[@]}" up -d --wait elasticsearch edot-collector; then
+  docker inspect --format 'Elasticsearch: status={{.State.Status}} exit={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} memory_limit_bytes={{.HostConfig.Memory}}' "$ES_LOCAL_CONTAINER_NAME" >&2 || true
+  exit 1
+fi
 "${compose[@]}" run --rm --no-deps kibana_settings
 cat > kibana.yml <<YAML
 server.port: 5601

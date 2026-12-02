@@ -5,6 +5,7 @@
  * 2.0.
  */
 
+import { autotraceServicesRoute } from './autotrace_services';
 import Boom from '@hapi/boom';
 import {
   routeDefinitions,
@@ -898,6 +899,7 @@ const serviceIngestionTypeRoute = createApmServerRoute({
 });
 
 export const serviceRouteRepository = {
+  ...autotraceServicesRoute,
   ...servicesRoute,
   ...servicesDetailedStatisticsRoute,
   ...serviceMetadataDetailsRoute,
